@@ -1,0 +1,145 @@
+name: PeakCut cloud processing test
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_url:
+        description: "YouTube, Twitch or Kick video URL that you own or have permission to use"
+        required: true
+        type: string
+      clip_count:
+        description: "Number of clips to generate (1-3 for the test)"
+        required: true
+        default: "1"
+        type: string
+      clip_length:
+        description: "Maximum clip length in seconds"
+        required: true
+        default: "30"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  process:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      NEONCLIPPING_NO_AUTOUPDATE: "1"
+      NEONCLIPPING_DATA_DIR: ${{ github.workspace }}/data
+      PYTHONUTF8: "1"
+    steps:
+      - name: Check out PeakCut fork
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Install NeonClipping dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Start NeonClipping API
+        run: |
+          nohup python -m uvicorn app:app --host 127.0.0.1 --port 8770 > server.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:8770/healthz; then
+              echo
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "NeonClipping did not start:"
+          cat server.log
+          exit 1
+
+      - name: Generate test clip
+        env:
+          SOURCE_URL: ${{ inputs.source_url }}
+          CLIP_COUNT: ${{ inputs.clip_count }}
+          CLIP_LENGTH: ${{ inputs.clip_length }}
+        run: |
+          python - <<'PY'
+          import json, os, time, urllib.request, urllib.error
+
+          base = "http://127.0.0.1:8770"
+          payload = {
+              "url": os.environ["SOURCE_URL"].strip(),
+              "count": max(1, min(3, int(os.environ["CLIP_COUNT"]))),
+              "min_len": 10,
+              "max_len": max(10, min(60, int(os.environ["CLIP_LENGTH"]))),
+              "mode": "fast",
+              "moment_profile": "balanced",
+              "source_height": 720,
+              "layout": "blur",
+          }
+
+          req = urllib.request.Request(
+              base + "/make",
+              data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=60) as response:
+                  job = json.load(response)["job"]
+          except Exception as exc:
+              raise SystemExit(f"Could not start clip job: {exc}")
+
+          print("Started job:", job)
+          deadline = time.time() + 18 * 60
+          last_stage = None
+          while time.time() < deadline:
+              try:
+                  with urllib.request.urlopen(base + "/make/" + job, timeout=30) as response:
+                      status = json.load(response)
+              except Exception as exc:
+                  raise SystemExit(f"Could not read job status: {exc}")
+
+              stage = status.get("stage") or status.get("message") or status.get("status")
+              if stage != last_stage:
+                  print("Progress:", stage)
+                  last_stage = stage
+
+              if status.get("status") == "done":
+                  clips = status.get("clips") or []
+                  if not clips:
+                      raise SystemExit("Job finished but produced no clips.")
+                  print("SUCCESS: generated", len(clips), "clip(s).")
+                  with open("peakcut-result.json", "w", encoding="utf-8") as f:
+                      json.dump(status, f, ensure_ascii=False, indent=2)
+                  break
+
+              if status.get("status") == "error":
+                  raise SystemExit("Processing failed: " + str(status.get("error") or status))
+              time.sleep(5)
+          else:
+              raise SystemExit("Timed out after 18 minutes. Check the server log artifact.")
+          PY
+
+      - name: Save server log
+        if: always()
+        run: |
+          if [ -f server.log ]; then tail -n 300 server.log > server-last-lines.log; fi
+
+      - name: Upload generated video and job data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: peakcut-cloud-test
+          path: |
+            data/
+            peakcut-result.json
+            server-last-lines.log
+          if-no-files-found: warn
+          retention-days: 1
